@@ -1,0 +1,2 @@
+source /home/lucas/repos/apt_nes/build/bootloader/gdbinit/symbols
+source /home/lucas/repos/apt_nes/build/bootloader/gdbinit/connect

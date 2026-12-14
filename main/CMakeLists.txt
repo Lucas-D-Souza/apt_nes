@@ -1,0 +1,13 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        emu_hal
+        apt_splash
+        nofrendo
+        lvgl
+        esp_timer
+        heap
+)
