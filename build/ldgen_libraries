@@ -88,6 +88,7 @@
 /home/lucas/repos/apt_nes/build/esp-idf/waveshare__esp_lcd_sh8601/libwaveshare__esp_lcd_sh8601.a
 /home/lucas/repos/apt_nes/build/esp-idf/SensorLib/libSensorLib.a
 /home/lucas/repos/apt_nes/build/esp-idf/bsp_twatch_ultra/libbsp_twatch_ultra.a
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/libapt_ctrl.a
 /home/lucas/repos/apt_nes/build/esp-idf/emu_hal/libemu_hal.a
 /home/lucas/repos/apt_nes/build/esp-idf/apt_splash/libapt_splash.a
 /home/lucas/repos/apt_nes/build/esp-idf/nofrendo/libnofrendo.a

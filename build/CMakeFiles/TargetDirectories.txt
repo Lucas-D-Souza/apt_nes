@@ -890,6 +890,13 @@
 /home/lucas/repos/apt_nes/build/esp-idf/bsp_twatch_ultra/CMakeFiles/install.dir
 /home/lucas/repos/apt_nes/build/esp-idf/bsp_twatch_ultra/CMakeFiles/install/local.dir
 /home/lucas/repos/apt_nes/build/esp-idf/bsp_twatch_ultra/CMakeFiles/install/strip.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/__idf_apt_ctrl.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/edit_cache.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/rebuild_cache.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/list_install_components.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/install.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/install/local.dir
+/home/lucas/repos/apt_nes/build/esp-idf/apt_ctrl/CMakeFiles/install/strip.dir
 /home/lucas/repos/apt_nes/build/esp-idf/emu_hal/CMakeFiles/__idf_emu_hal.dir
 /home/lucas/repos/apt_nes/build/esp-idf/emu_hal/CMakeFiles/edit_cache.dir
 /home/lucas/repos/apt_nes/build/esp-idf/emu_hal/CMakeFiles/rebuild_cache.dir

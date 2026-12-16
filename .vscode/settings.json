@@ -12,5 +12,6 @@
       "--background-index",
       "--query-driver=**",
       "--compile-commands-dir=/home/lucas/repos/apt_nes/build"
-    ]
+    ],
+    "idf.port": "/dev/ttyACM1"
 }

@@ -36,17 +36,28 @@ constexpr const char *kFdsBiosPath = "/sdcard/roms/nes/disksys.rom";
 constexpr uint32_t kAudioRate      = 32000;
 constexpr size_t   kAudioBufBytes  = 16384;
 
-// Geometria de video 1,25x (256x224 -> 320x280) - todas coordenadas pares (CO5300)
+// Geometria Retrato 1,25x (256x224 -> 320x280) - coordenadas pares (CO5300)
 constexpr int kSrcW         = 256;
-constexpr int kSrcCropY     = 8;    // Corta 8 px de overscan superior e inferior
-constexpr int kSrcH         = 224;  // 14 fatias de 16 linhas
-constexpr int kDstW         = 320;  // 256 * 5 / 4
-constexpr int kDstH         = 280;  // 224 * 5 / 4
-constexpr int kSliceSrcH    = 16;   // 4 grupos de 4 linhas
-constexpr int kSliceDstH    = 20;   // 4 grupos de 5 linhas (par)
+constexpr int kSrcCropY     = 8;
+constexpr int kSrcH         = 224;
+constexpr int kDstW         = 320;
+constexpr int kDstH         = 280;
+constexpr int kSliceSrcH    = 16;
+constexpr int kSliceDstH    = 20;
 constexpr int kSliceCount   = kSrcH / kSliceSrcH; // 14 fatias
-constexpr int kVideoX       = 44;   // Centralizado em 410 px (par)
-constexpr int kVideoY       = 44;   // Abaixo da barra SELECT|MENU|START (par)
+constexpr int kVideoX       = 44;
+constexpr int kVideoY       = 44;
+
+// Geometria Paisagem 1,75x (256x224 -> 448x392, 90° anti-horario, botoes no topo)
+// Reaproveita s_dma_buf[2] (392 * 14 = 5488 px <= 320 * 20 = 6400 px)
+constexpr int kLandW        = 448; // 256 * 7 / 4 (ao longo de py fisico)
+constexpr int kLandH        = 392; // 224 * 7 / 4 (ao longo de px fisico)
+constexpr int kLandPxStart  = 8;   // 8..400 (par)
+constexpr int kLandPyStart  = 26;  // 26..474 (par)
+constexpr int kLandSlicePy  = 14;  // 2 grupos de 7 linhas fisicas (par)
+constexpr int kLandSlices   = kLandW / kLandSlicePy; // 32 fatias
+
+static constexpr uint8_t kMap7to4[7] = {0, 0, 1, 2, 2, 3, 3};
 
 static constexpr const char *kPaletteNames[NES_PALETTE_COUNT] = {
     "Nofrendo", "Composite", "NES Classic", "NTSC", "PVM", "Smooth"
@@ -73,11 +84,20 @@ int                       s_volume_pct     = 75;
 
 std::atomic<bool>         s_running{false};
 std::atomic<bool>         s_paused{false};
+std::atomic<bool>         s_landscape{false};
 std::atomic<bool>         s_exit_game{false};
 std::atomic<bool>         s_exit_factory{false};
 std::atomic<bool>         s_menu_req{false};
+std::atomic<bool>         s_resume_req{false};
+std::atomic<bool>         s_reset_req{false};
 std::atomic<int>          s_launch_idx{-1};
 std::atomic<uint8_t>      s_pad_state{0};
+std::atomic<bool>         s_emu_is_paused{false};
+std::atomic<bool>         s_clear_screen_req{false};
+// std::atomic<uint32_t>     s_dbg_frames{0};
+// std::atomic<int>          s_dbg_stage{0};
+// std::atomic<int>          s_dbg_slice{0};
+
 
 TaskHandle_t              s_emu_task       = nullptr;
 TaskHandle_t              s_audio_task     = nullptr;
@@ -85,12 +105,16 @@ TaskHandle_t              s_input_task     = nullptr;
 StreamBufferHandle_t      s_audio_sb       = nullptr;
 
 // Objetos LVGL
-lv_obj_t *s_scr_menu   = nullptr;
-lv_obj_t *s_scr_play   = nullptr;
-lv_obj_t *s_pause_ov   = nullptr;
-lv_obj_t *s_lbl_vol    = nullptr;
-lv_obj_t *s_lbl_pal    = nullptr;
-lv_obj_t *s_lbl_status = nullptr;
+lv_obj_t *s_scr_menu       = nullptr;
+lv_obj_t *s_scr_play       = nullptr;
+lv_obj_t *s_pause_ov       = nullptr;
+lv_obj_t *s_lbl_menu_sub   = nullptr;
+lv_obj_t *s_lbl_menu_ctrl  = nullptr;
+lv_obj_t *s_lbl_menu_pair  = nullptr;
+lv_obj_t *s_lbl_vol        = nullptr;
+lv_obj_t *s_lbl_pal        = nullptr;
+lv_obj_t *s_lbl_pause_ctrl = nullptr;
+lv_obj_t *s_lbl_status     = nullptr;
 
 // ============================================================
 // UTILITARIOS DE ARQUIVOS E PALETA
@@ -160,7 +184,6 @@ void build_nes_palette(int pal_idx)
     uint16_t *pal = static_cast<uint16_t *>(nofrendo_buildpalette(static_cast<nespal_t>(pal_idx), 16));
     if (!pal) return;
     for (int i = 0; i < 256; i++) {
-        // Converte RGB565 LE -> RGB565 BE para envio direto via QSPI DMA
         uint16_t c = pal[i];
         s_pal_be[i] = static_cast<uint16_t>((c >> 8) | (c << 8));
     }
@@ -175,8 +198,27 @@ void save_battery_sram_if_present(void)
     }
 }
 
+void update_menu_ctrl_labels(void)
+{
+    bool en   = emu_hal::ext_pad_is_enabled();
+    bool conn = emu_hal::ext_pad_is_connected();
+    bool pair = emu_hal::ext_pad_is_pairing();
+
+    if (s_lbl_menu_sub) {
+        const char *cst = pair ? "Pareando..." : (conn ? "Ctrl OK" : (en ? "Aguard. Ctrl" : "Touch"));
+        lv_label_set_text_fmt(s_lbl_menu_sub, "%s  |  Bat: %u%%",
+                              cst, (unsigned)emu_hal::get_battery_percent());
+    }
+    if (s_lbl_menu_ctrl) {
+        lv_label_set_text(s_lbl_menu_ctrl, en ? "Ctrl Ext: ON" : "Ctrl Ext: OFF");
+    }
+    if (s_lbl_menu_pair) {
+        lv_label_set_text(s_lbl_menu_pair, pair ? "Pareando..." : "Parear");
+    }
+}
+
 // ============================================================
-// PIPELINE DE VIDEO 1,25x (256x224 -> 320x280) POR FATIAS DMA
+// PIPELINE DE VIDEO: RETRATO 1,25x (320x280) E PAISAGEM 1,75x (448x392)
 // ============================================================
 inline void IRAM_ATTR expand_line_4to5(const uint8_t *src, uint16_t *dst)
 {
@@ -195,18 +237,18 @@ inline void IRAM_ATTR expand_line_4to5(const uint8_t *src, uint16_t *dst)
     }
 }
 
-void nes_blit_frame(uint8_t *bmp)
+void nes_blit_portrait(uint8_t *bmp)
 {
-    if (!bmp || !s_dma_buf[0] || !s_dma_buf[1]) return;
-
+    // s_dbg_stage.store(2, std::memory_order_relaxed);
     for (int slice = 0; slice < kSliceCount; slice++) {
+        // s_dbg_slice.store(slice, std::memory_order_relaxed);
+
         uint16_t *out = s_dma_buf[s_dma_idx];
         s_dma_idx ^= 1;
 
         int src_y_base = kSrcCropY + slice * kSliceSrcH;
         uint16_t *dst_row = out;
 
-        // 4 grupos de 4 linhas -> 4 grupos de 5 linhas (= 20 linhas por fatia)
         for (int g = 0; g < 4; g++) {
             int sy = src_y_base + g * 4;
             const uint8_t *r0 = NES_SCREEN_GETPTR(bmp, 0, sy + 0);
@@ -229,13 +271,73 @@ void nes_blit_frame(uint8_t *bmp)
         }
 
         int y0 = kVideoY + slice * kSliceDstH;
-        int y1 = y0 + kSliceDstH;
-        emu_hal::display_draw_bitmap(kVideoX, y0, kVideoX + kDstW, y1, out);
+        emu_hal::display_draw_bitmap(kVideoX, y0, kVideoX + kDstW, y0 + kSliceDstH, out);
+    }
+}
+
+void IRAM_ATTR nes_blit_landscape(uint8_t *bmp)
+{
+    const uint16_t *pal = s_pal_be;
+
+    // 32 fatias ao longo de py fisico (cada fatia = 14 linhas fisicas x 392 colunas fisicas)
+    // s_dbg_stage.store(3, std::memory_order_relaxed);
+    for (int slice = 0; slice < kLandSlices; slice++) {
+        // s_dbg_slice.store(slice, std::memory_order_relaxed);
+        uint16_t *out = s_dma_buf[s_dma_idx];
+        s_dma_idx ^= 1;
+
+        int py_off  = slice * kLandSlicePy;
+        int prev_sx = -1;
+        uint16_t *dst_row = out;
+
+        for (int r = 0; r < kLandSlicePy; r++) {
+            // Rotacao 90° anti-horaria: lx = (kLandW - 1) - (py_off + r)
+            int lx = (kLandW - 1) - (py_off + r);
+            int sx = (lx / 7) * 4 + kMap7to4[lx % 7];
+
+            if (sx == prev_sx && r > 0) {
+                memcpy(dst_row, dst_row - kLandH, kLandH * sizeof(uint16_t));
+            } else {
+                const uint8_t *col = NES_SCREEN_GETPTR(bmp, sx, kSrcCropY);
+                uint16_t *d = dst_row;
+                for (int i = 0; i < kSrcH; i += 4) {
+                    uint16_t p0 = pal[col[0]];
+                    uint16_t p1 = pal[col[NES_SCREEN_PITCH]];
+                    uint16_t p2 = pal[col[NES_SCREEN_PITCH * 2]];
+                    uint16_t p3 = pal[col[NES_SCREEN_PITCH * 3]];
+                    d[0] = p0;
+                    d[1] = p0;
+                    d[2] = p1;
+                    d[3] = p2;
+                    d[4] = p2;
+                    d[5] = p3;
+                    d[6] = p3;
+                    d += 7;
+                    col += NES_SCREEN_PITCH * 4;
+                }
+                prev_sx = sx;
+            }
+            dst_row += kLandH;
+        }
+
+        int py0 = kLandPyStart + py_off;
+        emu_hal::display_draw_bitmap(kLandPxStart, py0,
+                                     kLandPxStart + kLandH, py0 + kLandSlicePy, out);
+    }
+}
+
+void nes_blit_frame(uint8_t *bmp)
+{
+    if (!bmp || !s_dma_buf[0] || !s_dma_buf[1]) return;
+    if (s_landscape.load(std::memory_order_relaxed)) {
+        nes_blit_landscape(bmp);
+    } else {
+        nes_blit_portrait(bmp);
     }
 }
 
 // ============================================================
-// TASKS: AUDIO (CORE 0), MULTI-TOUCH (CORE 0) E EMULACAO (CORE 1)
+// TASKS: AUDIO (CORE 0), INPUT TOUCH + ESP-NOW (CORE 0), EMU (CORE 1)
 // ============================================================
 void audio_task_fn(void *)
 {
@@ -257,12 +359,21 @@ void audio_task_fn(void *)
 void input_poll_task_fn(void *)
 {
     EmuTouchPoint pts[5];
-    bool prev_menu = false;
+    bool prev_menu     = false;
+    bool prev_ext_menu = false;
 
     while (s_running.load(std::memory_order_relaxed)) {
         if (emu_hal::poll_menu_hw_button()) {
             s_menu_req.store(true);
         }
+
+        // Botoes do controle externo ESP-NOW (ativos mesmo em pausa para despausar no MENU)
+        uint16_t ext = emu_hal::ext_pad_get_buttons();
+        bool ext_menu = (ext & APT_BTN_MENU) != 0;
+        if (ext_menu && !prev_ext_menu) {
+            s_menu_req.store(true);
+        }
+        prev_ext_menu = ext_menu;
 
         if (s_paused.load(std::memory_order_relaxed)) {
             s_pad_state.store(0);
@@ -271,47 +382,51 @@ void input_poll_task_fn(void *)
             continue;
         }
 
-        uint8_t n = emu_hal::touch_read_multi(pts, 5);
         uint8_t mask = 0;
+        if (ext & APT_BTN_UP)     mask |= NES_PAD_UP;
+        if (ext & APT_BTN_DOWN)   mask |= NES_PAD_DOWN;
+        if (ext & APT_BTN_LEFT)   mask |= NES_PAD_LEFT;
+        if (ext & APT_BTN_RIGHT)  mask |= NES_PAD_RIGHT;
+        if (ext & APT_BTN_A)      mask |= NES_PAD_A;
+        if (ext & APT_BTN_B)      mask |= NES_PAD_B;
+        if (ext & APT_BTN_START)  mask |= NES_PAD_START;
+        if (ext & APT_BTN_SELECT) mask |= NES_PAD_SELECT;
+
         bool menu_hit = false;
 
-        for (uint8_t i = 0; i < n; i++) {
-            int tx = pts[i].x;
-            int ty = pts[i].y;
+        // No modo retrato, soma tambem os controles multi-touch na tela
+        if (!s_landscape.load(std::memory_order_relaxed)) {
+            uint8_t n = emu_hal::touch_read_multi(pts, 5);
+            for (uint8_t i = 0; i < n; i++) {
+                int tx = pts[i].x;
+                int ty = pts[i].y;
 
-            // Barra superior: SELECT | MENU | START (y < 44)
-            if (ty < 44) {
-                if (tx < 152) {
-                    mask |= NES_PAD_SELECT;
-                } else if (tx <= 258) {
-                    menu_hit = true;
-                } else {
-                    mask |= NES_PAD_START;
+                if (ty < 44) {
+                    if (tx < 152)       mask |= NES_PAD_SELECT;
+                    else if (tx <= 258) menu_hit = true;
+                    else                mask |= NES_PAD_START;
+                    continue;
                 }
-                continue;
-            }
 
-            // Area de controles abaixo do video (y >= 328)
-            if (ty >= 328) {
-                if (tx < 195) {
-                    // D-Pad esquerdo centrado em (98, 418) com deadzone +-18px
-                    int dx = tx - 98;
-                    int dy = ty - 418;
-                    if (dx < -18) mask |= NES_PAD_LEFT;
-                    else if (dx > 18) mask |= NES_PAD_RIGHT;
-                    if (dy < -18) mask |= NES_PAD_UP;
-                    else if (dy > 18) mask |= NES_PAD_DOWN;
-                } else {
-                    // Botoes B (256, 444) e A (344, 392) - suporta B+A simultaneos
-                    int dbx = tx - 256, dby = ty - 444;
-                    int dax = tx - 344, day = ty - 392;
-                    bool hit_b = (dbx * dbx + dby * dby) <= (50 * 50);
-                    bool hit_a = (dax * dax + day * day) <= (50 * 50);
-                    if (hit_b) mask |= NES_PAD_B;
-                    if (hit_a) mask |= NES_PAD_A;
-                    if (!hit_b && !hit_a) {
-                        if (tx >= 300) mask |= NES_PAD_A;
-                        else           mask |= NES_PAD_B;
+                if (ty >= 328) {
+                    if (tx < 195) {
+                        int dx = tx - 98;
+                        int dy = ty - 418;
+                        if (dx < -18)      mask |= NES_PAD_LEFT;
+                        else if (dx > 18)  mask |= NES_PAD_RIGHT;
+                        if (dy < -18)      mask |= NES_PAD_UP;
+                        else if (dy > 18)  mask |= NES_PAD_DOWN;
+                    } else {
+                        int dbx = tx - 256, dby = ty - 444;
+                        int dax = tx - 344, day = ty - 392;
+                        bool hit_b = (dbx * dbx + dby * dby) <= (50 * 50);
+                        bool hit_a = (dax * dax + day * day) <= (50 * 50);
+                        if (hit_b) mask |= NES_PAD_B;
+                        if (hit_a) mask |= NES_PAD_A;
+                        if (!hit_b && !hit_a) {
+                            if (tx >= 300) mask |= NES_PAD_A;
+                            else           mask |= NES_PAD_B;
+                        }
                     }
                 }
             }
@@ -336,10 +451,17 @@ void emu_task_fn(void *)
     int skip_frames = 0;
 
     while (s_running.load(std::memory_order_relaxed)) {
-        if (s_paused.load(std::memory_order_relaxed)) {
+        if (s_paused.load(std::memory_order_acquire)) {
+            s_emu_is_paused.store(true, std::memory_order_release);
+            // s_dbg_stage.store(0, std::memory_order_relaxed);
             next_frame_us = esp_timer_get_time();
-            vTaskDelay(pdMS_TO_TICKS(20));
+            vTaskDelay(pdMS_TO_TICKS(15));
             continue;
+        }
+        s_emu_is_paused.store(false, std::memory_order_release);
+
+        if (s_clear_screen_req.exchange(false, std::memory_order_acq_rel)) {
+            emu_hal::display_clear_black();
         }
 
         int refresh = (s_nes && s_nes->refresh_rate > 0) ? s_nes->refresh_rate : 60;
@@ -347,10 +469,12 @@ void emu_task_fn(void *)
 
         input_update(0, s_pad_state.load(std::memory_order_relaxed));
         bool draw = (skip_frames == 0);
+        // s_dbg_stage.store(1, std::memory_order_relaxed);
         nes_emulate(draw);
+        // s_dbg_frames.fetch_add(1, std::memory_order_relaxed);
 
-        // Envia audio da APU escalado pelo volume para a task do Core 0
         if (s_nes && s_nes->apu && s_nes->apu->buffer && s_audio_sb) {
+            // s_dbg_stage.store(4, std::memory_order_relaxed);
             int frames = s_nes->apu->samples_per_frame;
             int total_samples = s_nes->apu->stereo ? (frames * 2) : frames;
             if (total_samples > 1400) total_samples = 1400;
@@ -369,6 +493,7 @@ void emu_task_fn(void *)
                               pdMS_TO_TICKS(18));
         }
 
+        // s_dbg_stage.store(5, std::memory_order_relaxed);
         next_frame_us += frame_us;
         int64_t now_us = esp_timer_get_time();
         int64_t rem_us = next_frame_us - now_us;
@@ -383,6 +508,8 @@ void emu_task_fn(void *)
             skip_frames--;
         }
     }
+    s_emu_is_paused.store(true, std::memory_order_release);
+
 
     emu_hal::display_wait_flush();
     s_emu_task = nullptr;
@@ -443,20 +570,49 @@ void build_menu_screen(void)
     lv_label_set_text(hdr, "NES Emu (Nofrendo)");
     lv_obj_set_style_text_font(hdr, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(hdr, lv_color_hex(0xF87171), 0);
-    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 14);
+    lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 12);
 
-    lv_obj_t *sub = lv_label_create(s_scr_menu);
-    char sbuf[64];
-    snprintf(sbuf, sizeof(sbuf), "/sdcard/roms/nes  |  Bat: %u%%",
-             (unsigned)emu_hal::get_battery_percent());
-    lv_label_set_text(sub, sbuf);
-    lv_obj_set_style_text_font(sub, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(sub, lv_color_hex(0x94A3B8), 0);
-    lv_obj_align(sub, LV_ALIGN_TOP_MID, 0, 42);
+    s_lbl_menu_sub = lv_label_create(s_scr_menu);
+    lv_obj_set_style_text_font(s_lbl_menu_sub, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_lbl_menu_sub, lv_color_hex(0x94A3B8), 0);
+    lv_obj_align(s_lbl_menu_sub, LV_ALIGN_TOP_MID, 0, 38);
+
+    // Barra compacta de controle externo (ESP-NOW)
+    lv_obj_t *b_ctrl = lv_button_create(s_scr_menu);
+    lv_obj_set_pos(b_ctrl, 24, 62);
+    lv_obj_set_size(b_ctrl, 186, 36);
+    lv_obj_set_style_radius(b_ctrl, 10, 0);
+    lv_obj_set_style_bg_color(b_ctrl, lv_color_hex(0x1E293B), 0);
+    lv_obj_set_style_shadow_width(b_ctrl, 0, 0);
+    lv_obj_add_event_cb(b_ctrl, [](lv_event_t *) {
+        emu_hal::haptic_click();
+        emu_hal::ext_pad_set_enabled(!emu_hal::ext_pad_is_enabled());
+        update_menu_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_menu_ctrl = lv_label_create(b_ctrl);
+    lv_obj_set_style_text_font(s_lbl_menu_ctrl, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_menu_ctrl);
+
+    lv_obj_t *b_pair = lv_button_create(s_scr_menu);
+    lv_obj_set_pos(b_pair, 220, 62);
+    lv_obj_set_size(b_pair, 166, 36);
+    lv_obj_set_style_radius(b_pair, 10, 0);
+    lv_obj_set_style_bg_color(b_pair, lv_color_hex(0x0284C7), 0);
+    lv_obj_set_style_shadow_width(b_pair, 0, 0);
+    lv_obj_add_event_cb(b_pair, [](lv_event_t *) {
+        emu_hal::haptic_click();
+        emu_hal::ext_pad_start_pairing(15000);
+        update_menu_ctrl_labels();
+    }, LV_EVENT_CLICKED, nullptr);
+    s_lbl_menu_pair = lv_label_create(b_pair);
+    lv_obj_set_style_text_font(s_lbl_menu_pair, &lv_font_montserrat_14, 0);
+    lv_obj_center(s_lbl_menu_pair);
+
+    update_menu_ctrl_labels();
 
     lv_obj_t *list = lv_obj_create(s_scr_menu);
-    lv_obj_set_size(list, 376, 366);
-    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 68);
+    lv_obj_set_size(list, 376, 326);
+    lv_obj_align(list, LV_ALIGN_TOP_MID, 0, 106);
     lv_obj_set_style_bg_opa(list, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(list, 0, 0);
     lv_obj_set_style_pad_all(list, 4, 0);
@@ -475,7 +631,7 @@ void build_menu_screen(void)
     } else {
         for (size_t i = 0; i < s_roms.size(); i++) {
             lv_obj_t *btn = lv_button_create(list);
-            lv_obj_set_size(btn, lv_pct(100), 50);
+            lv_obj_set_size(btn, lv_pct(100), 48);
             lv_obj_set_style_radius(btn, 12, 0);
             lv_obj_set_style_bg_color(btn, lv_color_hex(0x111827), 0);
             lv_obj_set_style_border_color(btn, lv_color_hex(0x1E293B), 0);
@@ -521,32 +677,69 @@ void set_pause_status(const char *msg)
     if (s_lbl_status) lv_label_set_text(s_lbl_status, msg);
 }
 
+void pause_emu_sync(void)
+{
+    s_paused.store(true, std::memory_order_release);
+    if (s_emu_task) {
+        int waited = 0;
+        while (!s_emu_is_paused.load(std::memory_order_acquire) && waited < 500) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            waited += 5;
+        }
+        if (waited >= 500) {
+            ESP_LOGW(kTag, "Timeout aguardando emu_task pausar");
+        }
+    }
+    emu_hal::display_wait_flush();
+}
+
+void apply_orientation_surface(bool landscape, bool lvgl_already_paused)
+{
+    s_landscape.store(landscape, std::memory_order_relaxed);
+    if (landscape) {
+        if (!lvgl_already_paused) {
+            emu_hal::display_pause_lvgl(true);
+        }
+        s_clear_screen_req.store(true, std::memory_order_release);
+    } else {
+        if (emu_hal::display_lock(300)) {
+            if (s_pause_ov) lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
+            if (s_scr_play) lv_obj_invalidate(s_scr_play);
+            emu_hal::display_unlock();
+        }
+        emu_hal::display_pause_lvgl(true);
+    }
+}
+
 void resume_game_from_pause(void)
 {
     if (!emu_hal::display_lock(300)) return;
     if (s_pause_ov) lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
     emu_hal::display_unlock();
 
-    emu_hal::display_pause_lvgl(true);
-    if (s_nes && s_nes->vidbuf) {
-        nes_blit_frame(s_nes->vidbuf);
-    }
-    s_paused.store(false);
+    apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
+    emu_hal::ext_pad_set_status("NES", false);
+    s_paused.store(false, std::memory_order_release);
 }
 
 void open_pause_menu(void)
 {
-    s_paused.store(true);
-    vTaskDelay(pdMS_TO_TICKS(30));
-    emu_hal::display_wait_flush();
+    pause_emu_sync();
     if (s_audio_sb) xStreamBufferReset(s_audio_sb);
+    emu_hal::ext_pad_set_status("NES", true);
 
     emu_hal::display_pause_lvgl(false);
     if (emu_hal::display_lock(300)) {
         if (s_lbl_vol) lv_label_set_text_fmt(s_lbl_vol, "Volume: %d%%", s_volume_pct);
         if (s_lbl_pal) lv_label_set_text_fmt(s_lbl_pal, "Paleta: %s", kPaletteNames[s_cur_palette]);
+        if (s_lbl_pause_ctrl) {
+            const char *st = emu_hal::ext_pad_is_connected() ? "OK"
+                           : (emu_hal::ext_pad_is_enabled() ? "ON" : "OFF");
+            lv_label_set_text_fmt(s_lbl_pause_ctrl, "Ctrl Ext: %s (Toque p/ Parear)", st);
+        }
         set_pause_status("Jogo pausado");
         if (s_pause_ov) lv_obj_remove_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
+        if (s_scr_play) lv_obj_invalidate(s_scr_play);
         emu_hal::display_unlock();
     }
 }
@@ -560,7 +753,6 @@ void build_play_screen(void)
     lv_obj_set_style_bg_color(s_scr_play, lv_color_black(), 0);
     lv_obj_clear_flag(s_scr_play, LV_OBJ_FLAG_SCROLLABLE);
 
-    // Moldura fina ao redor da janela 320x280
     lv_obj_t *frame = lv_obj_create(s_scr_play);
     lv_obj_set_pos(frame, kVideoX - 2, kVideoY - 2);
     lv_obj_set_size(frame, kDstW + 4, kDstH + 4);
@@ -570,12 +762,10 @@ void build_play_screen(void)
     lv_obj_set_style_radius(frame, 0, 0);
     lv_obj_clear_flag(frame, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
 
-    // Barra superior: SELECT | MENU | START (alinhada a largura do video)
     make_pill_visual(s_scr_play, 50,  10, 96, 28, "SELECT", 0x1E293B);
     make_pill_visual(s_scr_play, 157, 10, 96, 28, "MENU",   0xB91C1C);
     make_pill_visual(s_scr_play, 264, 10, 96, 28, "START",  0x1E293B);
 
-    // D-Pad visual ampliado (centro 98, 418)
     lv_obj_t *dp_h = lv_obj_create(s_scr_play);
     lv_obj_set_pos(dp_h, 98 - 66, 418 - 22);
     lv_obj_set_size(dp_h, 132, 44);
@@ -594,19 +784,18 @@ void build_play_screen(void)
     lv_obj_set_style_border_width(dp_v, 2, 0);
     lv_obj_clear_flag(dp_v, static_cast<lv_obj_flag_t>(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE));
 
-    // Botoes B e A ampliados no rodape
     make_round_visual(s_scr_play, 256, 444, 70, "B", 0x991B1B);
     make_round_visual(s_scr_play, 344, 392, 70, "A", 0xDC2626);
 
-    // Overlay de Pausa (oculto durante o gameplay)
+    // Overlay de Pausa
     s_pause_ov = lv_obj_create(s_scr_play);
-    lv_obj_set_size(s_pause_ov, 340, 412);
+    lv_obj_set_size(s_pause_ov, 344, 434);
     lv_obj_center(s_pause_ov);
     lv_obj_set_style_bg_color(s_pause_ov, lv_color_hex(0x0F172A), 0);
     lv_obj_set_style_border_color(s_pause_ov, lv_color_hex(0xEF4444), 0);
     lv_obj_set_style_border_width(s_pause_ov, 2, 0);
     lv_obj_set_style_radius(s_pause_ov, 18, 0);
-    lv_obj_set_style_pad_all(s_pause_ov, 12, 0);
+    lv_obj_set_style_pad_all(s_pause_ov, 10, 0);
     lv_obj_set_style_pad_row(s_pause_ov, 6, 0);
     lv_obj_set_flex_flow(s_pause_ov, LV_FLEX_FLOW_COLUMN);
     lv_obj_add_flag(s_pause_ov, LV_OBJ_FLAG_HIDDEN);
@@ -618,7 +807,7 @@ void build_play_screen(void)
 
     auto add_pbtn = [&](const char *txt, uint32_t col, lv_event_cb_t cb) -> lv_obj_t * {
         lv_obj_t *b = lv_button_create(s_pause_ov);
-        lv_obj_set_size(b, lv_pct(100), 38);
+        lv_obj_set_size(b, lv_pct(100), 36);
         lv_obj_set_style_radius(b, 10, 0);
         lv_obj_set_style_bg_color(b, lv_color_hex(col), 0);
         lv_obj_set_style_shadow_width(b, 0, 0);
@@ -631,7 +820,7 @@ void build_play_screen(void)
     };
 
     add_pbtn("Continuar", 0x059669, [](lv_event_t *) {
-        resume_game_from_pause();
+        s_resume_req.store(true);
     });
 
     s_lbl_vol = add_pbtn("Volume: 75%", 0x1E293B, [](lv_event_t *) {
@@ -642,6 +831,11 @@ void build_play_screen(void)
     s_lbl_pal = add_pbtn("Paleta: PVM", 0x1E293B, [](lv_event_t *) {
         build_nes_palette((s_cur_palette + 1) % NES_PALETTE_COUNT);
         if (s_lbl_pal) lv_label_set_text_fmt(s_lbl_pal, "Paleta: %s", kPaletteNames[s_cur_palette]);
+    });
+
+    s_lbl_pause_ctrl = add_pbtn("Ctrl Ext: Parear", 0x0369A1, [](lv_event_t *) {
+        emu_hal::ext_pad_start_pairing(15000);
+        set_pause_status("Aguardando controle (15s)...");
     });
 
     add_pbtn("Salvar Estado", 0x0284C7, [](lv_event_t *) {
@@ -656,9 +850,9 @@ void build_play_screen(void)
     });
 
     add_pbtn("Resetar Jogo", 0x475569, [](lv_event_t *) {
-        if (s_nes) nes_reset(true);
-        resume_game_from_pause();
+        s_reset_req.store(true);
     });
+
 
     add_pbtn("Trocar ROM", 0x92400E, [](lv_event_t *) {
         s_exit_game.store(true);
@@ -699,6 +893,8 @@ void stop_game_session(void)
         nes_shutdown();
         s_nes = nullptr;
     }
+    s_landscape.store(false);
+    emu_hal::ext_pad_set_status("NES", true);
 }
 
 bool start_game_session(const RomEntry &rom)
@@ -706,9 +902,12 @@ bool start_game_session(const RomEntry &rom)
     s_cur_rom_base = rom.display_name;
     s_exit_game.store(false);
     s_menu_req.store(false);
+    s_resume_req.store(false);
+    s_reset_req.store(false);
+    s_emu_is_paused.store(false);
     s_pad_state.store(0);
+    s_clear_screen_req.store(false);
 
-    // Aloca framebuffer 8-bit do NES (65 KB) e buffers DMA de fatia (2 x 12,8 KB)
     if (!s_nes_vidbuf) {
         size_t vb_sz = static_cast<size_t>(NES_SCREEN_PITCH * NES_SCREEN_HEIGHT);
         s_nes_vidbuf = static_cast<uint8_t *>(
@@ -757,7 +956,6 @@ bool start_game_session(const RomEntry &rom)
     ppu_setopt(PPU_LIMIT_SPRITES, 1);
     build_nes_palette(s_cur_palette);
 
-    // 2 quadros iniciais silenciosos para estabilizar restauracao de save states
     nes_emulate(false);
     nes_emulate(false);
 
@@ -765,17 +963,34 @@ bool start_game_session(const RomEntry &rom)
     emu_hal::audio_start(kAudioRate);
 
     build_play_screen();
-    emu_hal::display_pause_lvgl(true);
+    apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
+    emu_hal::ext_pad_set_status("NES", false);
 
     s_paused.store(false);
     s_running.store(true);
 
-    xTaskCreatePinnedToCore(audio_task_fn,      "nes_audio", 4096, nullptr, 5, &s_audio_task, 0);
-    xTaskCreatePinnedToCore(input_poll_task_fn, "nes_input", 4096, nullptr, 4, &s_input_task, 0);
-    xTaskCreatePinnedToCore(emu_task_fn,        "nes_emu",   8192, nullptr, 5, &s_emu_task,   1);
+    ESP_LOGI(kTag, "Heap interno antes das tasks: livre=%u B, maior_bloco=%u B",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-    ESP_LOGI(kTag, "NES rodando: %s (%d Hz)", rom.display_name.c_str(), s_nes->refresh_rate);
+    BaseType_t ok_aud = xTaskCreatePinnedToCore(audio_task_fn,      "nes_audio", 4096, nullptr, 5, &s_audio_task, 0);
+    BaseType_t ok_inp = xTaskCreatePinnedToCore(input_poll_task_fn, "nes_input", 3072, nullptr, 4, &s_input_task, 0);
+    BaseType_t ok_emu = xTaskCreatePinnedToCore(emu_task_fn,        "nes_emu",   8192, nullptr, 5, &s_emu_task,   1);
+
+    if (ok_aud != pdPASS || ok_inp != pdPASS || ok_emu != pdPASS) {
+        ESP_LOGE(kTag, "Falha ao criar tasks (aud=%d inp=%d emu=%d, livre=%u B)",
+                 (int)ok_aud, (int)ok_inp, (int)ok_emu,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        stop_game_session();
+        return false;
+    }
+
+    ESP_LOGI(kTag, "NES rodando: %s (%d Hz, land=%d, interno_livre=%u B)",
+             rom.display_name.c_str(), s_nes->refresh_rate,
+             s_landscape.load() ? 1 : 0,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     return true;
+
 }
 
 } // namespace
@@ -788,6 +1003,7 @@ extern "C" void app_main(void)
     if (!emu_hal::init()) {
         emu_hal::reboot_to_factory();
     }
+    emu_hal::ext_pad_set_status("NES", true);
 
     apt_splash::SplashScreen splash;
     if (emu_hal::display_lock(500)) {
@@ -810,6 +1026,8 @@ extern "C" void app_main(void)
         emu_hal::display_unlock();
     }
 
+    int ui_ticks = 0;
+
     while (true) {
         if (s_exit_factory.load() && !s_running.load()) {
             emu_hal::reboot_to_factory();
@@ -827,6 +1045,37 @@ extern "C" void app_main(void)
                 if (s_paused.load()) resume_game_from_pause();
                 else                 open_pause_menu();
             }
+
+            if (s_resume_req.exchange(false)) {
+                if (s_paused.load()) resume_game_from_pause();
+            }
+            if (s_reset_req.exchange(false)) {
+                if (s_nes) nes_reset(true);
+                resume_game_from_pause();
+            }
+
+
+            // Alternancia automatica Retrato <-> Paisagem conforme conexao do controle externo
+            if (!s_paused.load()) {
+                bool want_land = emu_hal::ext_pad_is_connected();
+                if (want_land != s_landscape.load(std::memory_order_relaxed)) {
+                    ESP_LOGI(kTag, "Alternando orientacao -> land=%d", want_land ? 1 : 0);
+                    pause_emu_sync();
+                    apply_orientation_surface(want_land, true);
+                    s_paused.store(false, std::memory_order_release);
+                }
+            }
+
+            // Heartbeat de diagnostico (1 Hz)
+            // if ((++ui_ticks % 33) == 0) {
+            //     uint32_t fps = s_dbg_frames.exchange(0);
+            //     ESP_LOGI(kTag, "DBG fps=%u stage=%d slice=%d land=%d conn=%d pause=%d btn=0x%04X",
+            //             (unsigned)fps, s_dbg_stage.load(), s_dbg_slice.load(),
+            //             s_landscape.load() ? 1 : 0, emu_hal::ext_pad_is_connected() ? 1 : 0,
+            //             s_paused.load() ? 1 : 0, (unsigned)emu_hal::ext_pad_get_buttons());
+            // }
+
+
             if (s_exit_game.exchange(false)) {
                 stop_game_session();
                 if (s_exit_factory.load()) {
@@ -835,6 +1084,13 @@ extern "C" void app_main(void)
                 scan_roms();
                 build_menu_screen();
             }
+        } else if ((++ui_ticks % 16) == 0) {
+            // Atualiza status de pareamento/conexao na tela de ROMs (~500 ms)
+            if (emu_hal::display_lock(50)) {
+                update_menu_ctrl_labels();
+                emu_hal::display_unlock();
+            }
+            emu_hal::ext_pad_set_status("NES", true);
         }
 
         vTaskDelay(pdMS_TO_TICKS(30));

@@ -254,7 +254,7 @@ IGNORE_EXTRA_COMPONENT:UNINITIALIZED=
 PROJECT_SOURCE_DIR:UNINITIALIZED=/home/lucas/repos/apt_nes
 
 //No help, variable specified on the command line.
-PYTHON:UNINITIALIZED=/home/lucas/.espressif/tools/python/v5.4.4/venv/bin/python3
+PYTHON:UNINITIALIZED=/home/lucas/.espressif/tools/python/v5.4.4/venv/bin/python
 
 //No help, variable specified on the command line.
 PYTHON_DEPS_CHECKED:UNINITIALIZED=1
