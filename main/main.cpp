@@ -961,6 +961,7 @@ bool start_game_session(const RomEntry &rom)
 
     s_audio_sb = xStreamBufferCreate(kAudioBufBytes, 512);
     emu_hal::audio_start(kAudioRate);
+    emu_hal::audio_set_boost(300); // 5.0x c/ soft-clipper
 
     build_play_screen();
     apply_orientation_surface(emu_hal::ext_pad_is_connected(), false);
